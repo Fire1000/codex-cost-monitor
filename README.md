@@ -29,7 +29,7 @@
 也可以在终端执行：
 
 ```powershell
-code --install-extension .\release\codex-cost-monitor-0.0.8.vsix
+code --install-extension .\release\codex-cost-monitor-0.0.9.vsix
 ```
 
 ### 前置条件
@@ -160,7 +160,7 @@ Get-ChildItem -Recurse -Filter "rollout-*.jsonl" "$env:USERPROFILE\.codex\sessio
 
 ### 历史轮次显示“未记录”API Key
 
-Codex 日志不保存 API Key，因此插件只能记录扩展开始运行之后捕获到的脱敏信息。更早的历史轮次无法准确补录。
+Codex 日志不保存 API Key。0.0.9 会在扩展中断后，使用同一会话前后轮次中一致的脱敏值和指纹自动补回漏记轮次；来源中会标记“相邻轮次恢复”。如果轮次前后缺少可用于对照的记录，或前后 API Key 不一致，则仍不会猜测补录。
 
 ## 开发
 

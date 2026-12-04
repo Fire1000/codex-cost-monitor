@@ -2,7 +2,7 @@
   "name": "codex-cost-monitor",
   "displayName": "Codex Cost Monitor",
   "description": "监控 Codex 会话 token 用量，按 DeepSeek 价格估算本轮费用",
-  "version": "0.0.8",
+  "version": "0.0.9",
   "publisher": "Fire1000",
   "license": "MIT",
   "repository": {
@@ -114,6 +114,7 @@
   },
   "scripts": {
     "compile": "tsc -p ./",
+    "test": "npm run compile && node scripts/smoke-test.js",
     "watch": "tsc -watch -p ./",
     "package:release": "node scripts/package-release.js",
     "vscode:prepublish": "npm run compile"

@@ -44,7 +44,7 @@ function emptyUsage(): TurnUsage {
 
 export class LogWatcher {
     private timer?: NodeJS.Timeout;
-    private fileCache = new Map<string, { mtime: number; turns: TurnRecord[] }>();
+    private fileCache = new Map<string, { mtime: number; size: number; turns: TurnRecord[] }>();
     private running = false;
     private initialScanComplete = false;
     private readonly knownTurnIds = new Set<string>();
@@ -52,7 +52,8 @@ export class LogWatcher {
 
     constructor(
         private readonly onUpdate: (d: CostData) => void,
-        runtimeHistoryDirectory?: string
+        runtimeHistoryDirectory?: string,
+        private readonly onError?: (error: unknown) => void
     ) {
         if (runtimeHistoryDirectory) {
             this.runtimeHistory = new RuntimeHistoryStore(runtimeHistoryDirectory);
@@ -84,9 +85,9 @@ export class LogWatcher {
             const allTurns: TurnRecord[] = [];
             for (const f of files) {
                 let cached = this.fileCache.get(f.path);
-                if (!cached || cached.mtime !== f.mtime) {
+                if (!cached || cached.mtime !== f.mtime || cached.size !== f.size) {
                     const parsed = await parseFileTurns(f.path);
-                    cached = { mtime: f.mtime, turns: parsed };
+                    cached = { mtime: f.mtime, size: f.size, turns: parsed };
                     this.fileCache.set(f.path, cached);
                 }
                 allTurns.push(...cached.turns);
@@ -119,13 +120,17 @@ export class LogWatcher {
                     if (shouldRecord) {
                         await this.runtimeHistory.record(turn.id, turn.startedAt, runtime);
                     }
+                }
+                await this.runtimeHistory.recoverMissingSnapshots(allTurns);
+                for (const turn of allTurns) {
                     turn.apiKeySnapshot = this.runtimeHistory.get(turn.id);
                 }
             }
             this.initialScanComplete = true;
 
             this.onUpdate({ currentTurn, days, runtime });
-        } catch {
+        } catch (error) {
+            this.onError?.(error);
             // 静默，下一轮重试
         } finally {
             this.running = false;
@@ -300,8 +305,8 @@ function beijingDate(ts: number): string {
     return `${y}-${m}-${dd}`;
 }
 
-async function listRolloutFiles(root: string): Promise<{ path: string; mtime: number }[]> {
-    const results: { path: string; mtime: number }[] = [];
+async function listRolloutFiles(root: string): Promise<{ path: string; mtime: number; size: number }[]> {
+    const results: { path: string; mtime: number; size: number }[] = [];
     async function walk(dir: string, depth: number) {
         if (depth > 6) return;
         let entries: fs.Dirent[];
@@ -314,7 +319,7 @@ async function listRolloutFiles(root: string): Promise<{ path: string; mtime: nu
             } else if (e.isFile() && /^rollout-.*\.jsonl$/.test(e.name)) {
                 try {
                     const st = await fs.promises.stat(full);
-                    results.push({ path: full, mtime: st.mtimeMs });
+                    results.push({ path: full, mtime: st.mtimeMs, size: st.size });
                 } catch { /* 忽略 */ }
             }
         }
