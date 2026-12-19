@@ -1,10 +1,13 @@
-import { CostData, TurnRecord, DaySummary } from './logWatcher';
-import { estimateUsage } from './costCalculator';
+import { BillingRecord, CostData, DaySummary, TurnRecord } from './logWatcher';
+import { Estimate, estimateSegments, estimateUsage } from './costCalculator';
 import { formatAmount, formatInt, formatTime, beijingToday } from './utils';
 import { RuntimeInfo } from './runtimeInfo';
 
 export interface TurnVM {
     turnKey: string;
+    sourceTurnId: string;
+    segmentIndex: number;
+    segmentCount: number;
     startedAtText: string;
     model: string;
     modelProvider: string;
@@ -13,7 +16,6 @@ export interface TurnVM {
     apiKeySource: string;
     periodLabel: string;
     userInput: string;
-    // 详情
     cachedInputUnitText: string;
     uncachedInputUnitText: string;
     outputUnitText: string;
@@ -26,34 +28,53 @@ export interface TurnVM {
     totalCostText: string;
 }
 
+export interface CurrentTurnVM {
+    turnKey: string;
+    startedAtText: string;
+    model: string;
+    modelProvider: string;
+    reasoningEffort: string;
+    apiKeyMasked: string;
+    apiKeySource: string;
+    periodLabel: string;
+    userInput: string;
+    totalCostText: string;
+    segments: TurnVM[];
+}
+
 export interface DayVM {
     date: string;
-    turnCount: number;
+    recordCount: number;
     totalCostText: string;
     totalCachedText: string;
     totalUncachedText: string;
     totalOutputText: string;
-    turns: TurnVM[];
+    records: TurnVM[];
 }
 
 export interface ViewModel {
     todayDate: string;
-    currentTurn: TurnVM | undefined;
+    currentTurn: CurrentTurnVM | undefined;
     today: DayVM | undefined;
     history: DayVM[];
 }
 
-export function turnToVM(
-    t: TurnRecord,
+interface RuntimeIdentity {
+    model: string;
+    modelProvider: string;
+    reasoningEffort: string;
+    apiKeyMasked: string;
+    apiKeySource: string;
+}
+
+function resolveRuntimeIdentity(
+    t: TurnRecord | BillingRecord,
     runtime?: RuntimeInfo
-): TurnVM {
-    const est = estimateUsage(t.usage, t.model, t.startedAt);
+): RuntimeIdentity {
     const hasRuntimeKey = !t.completed &&
         !!runtime?.apiKeyMasked &&
         runtime.apiKeyMasked !== '未检测到';
     return {
-        turnKey: t.id,
-        startedAtText: formatTime(t.startedAt),
         model: t.model && t.model !== 'unknown' ? t.model : (runtime?.model || 'unknown'),
         modelProvider: t.modelProvider || runtime?.modelProvider || '',
         reasoningEffort: t.reasoningEffort || runtime?.reasoningEffort || '',
@@ -63,8 +84,27 @@ export function turnToVM(
         apiKeySource: hasRuntimeKey
             ? runtime!.apiKeySource
             : (t.apiKeySnapshot?.apiKeySource || ''),
+    };
+}
+
+function estimateToVM(
+    identity: RuntimeIdentity,
+    startedAt: number,
+    userInput: string,
+    est: Estimate,
+    record: {
+        turnKey: string;
+        sourceTurnId: string;
+        segmentIndex: number;
+        segmentCount: number;
+    }
+): TurnVM {
+    return {
+        ...record,
+        startedAtText: formatTime(startedAt),
+        ...identity,
         periodLabel: est.periodLabel,
-        userInput: t.userInput || '',
+        userInput,
         cachedInputUnitText: String(est.price.cachedInput),
         uncachedInputUnitText: String(est.price.uncachedInput),
         outputUnitText: String(est.price.output),
@@ -78,12 +118,66 @@ export function turnToVM(
     };
 }
 
+/** 将一条历史计费段转换为表格行。 */
+export function turnToVM(
+    t: BillingRecord,
+    runtime?: RuntimeInfo
+): TurnVM {
+    const est = estimateUsage(t.usage, t.model, t.startedAt);
+    return estimateToVM(
+        resolveRuntimeIdentity(t, runtime),
+        t.startedAt,
+        t.userInput || '',
+        est,
+        {
+            turnKey: t.id,
+            sourceTurnId: t.turnId,
+            segmentIndex: t.segmentIndex + 1,
+            segmentCount: t.segmentCount,
+        }
+    );
+}
+
+/** 将当前任务按计费段分别定价，并汇总为本轮总费用。 */
+export function currentTurnToVM(
+    t: TurnRecord,
+    runtime?: RuntimeInfo
+): CurrentTurnVM {
+    const identity = resolveRuntimeIdentity(t, runtime);
+    const summary = estimateSegments(t.segments, t.model, t.startedAt);
+    const segments = summary.segments.map((est, i) => {
+        const segment = t.segments[i];
+        return estimateToVM(
+            identity,
+            segment?.startedAt ?? t.startedAt,
+            t.userInput || '',
+            est,
+            {
+                turnKey: segment?.id || t.id,
+                sourceTurnId: t.id,
+                segmentIndex: i + 1,
+                segmentCount: summary.segments.length,
+            }
+        );
+    });
+
+    return {
+        turnKey: t.id,
+        startedAtText: formatTime(t.startedAt),
+        ...identity,
+        periodLabel: summary.periodLabel,
+        userInput: t.userInput || '',
+        totalCostText: formatAmount(summary.totalCost),
+        segments,
+    };
+}
+
 export function dayToVM(d: DaySummary): DayVM {
     let totalCost = 0;
     let totalCached = 0;
     let totalUncached = 0;
     let totalOutput = 0;
-    const turns = d.turns.map(t => {
+    const records = d.records.map(t => {
         const est = estimateUsage(t.usage, t.model, t.startedAt);
         totalCost += est.totalCost;
         totalCached += est.cachedInputTokens;
@@ -93,12 +187,12 @@ export function dayToVM(d: DaySummary): DayVM {
     });
     return {
         date: d.date,
-        turnCount: d.turns.length,
+        recordCount: d.records.length,
         totalCostText: formatAmount(totalCost),
         totalCachedText: formatInt(totalCached),
         totalUncachedText: formatInt(totalUncached),
         totalOutputText: formatInt(totalOutput),
-        turns,
+        records,
     };
 }
 
@@ -109,7 +203,7 @@ export function buildViewModel(data: CostData): ViewModel {
     return {
         todayDate: today,
         currentTurn: data.currentTurn
-            ? turnToVM(data.currentTurn, data.runtime)
+            ? currentTurnToVM(data.currentTurn, data.runtime)
             : undefined,
         today: todaySummary ? dayToVM(todaySummary) : undefined,
         history,

@@ -34,6 +34,23 @@ export function renderHtml(): string {
     padding: 10px 14px;
     margin-bottom: 10px;
   }
+  .billing-segment {
+    margin-top: 14px;
+    padding-top: 10px;
+    border-top: 1px dashed var(--vscode-panel-border, #333);
+  }
+  .billing-segment-head {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 8px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .billing-segment-head .meta {
+    color: var(--vscode-descriptionForeground);
+    font-weight: 400;
+  }
   .section-title { font-size: 13px; font-weight: 600; margin-bottom: 6px; }
   .row { display: flex; justify-content: space-between; font-size: 12px; line-height: 1.8; }
   .k { color: var(--vscode-descriptionForeground); }
@@ -133,17 +150,33 @@ export function renderHtml(): string {
 
     function renderCurrent(t) {
       if (!t) return '<div class="sub">暂无数据</div>';
+      const segments = Array.isArray(t.segments) ? t.segments : [];
       return '<div class="total">' + esc(t.totalCostText) + ' 元</div>' +
-        '<div class="sub">按「' + esc(t.periodLabel) + '」价格估算 · ' + esc(t.startedAtText) + '</div>' +
+        '<div class="sub">按「' + esc(t.periodLabel) + '」价格分段估算 · 开始 ' + esc(t.startedAtText) + '</div>' +
         renderModelMeta(t) +
         renderApiKeyMeta(t) +
         '<div class="section">' +
           '<div class="section-title">用户输入</div>' +
           renderUserInput(t.userInput) +
         '</div>' +
+        segments.map((segment, index) =>
+          renderBillingSegment(segment, index, segments.length)
+        ).join('');
+    }
+
+    function renderBillingSegment(t, index, count) {
+      const title = count > 1
+        ? '计费段 ' + (index + 1) + ' / ' + count
+        : '计费明细';
+      return '<div class="billing-segment">' +
+        '<div class="billing-segment-head">' +
+          '<span>' + esc(title) + '</span>' +
+          '<span class="meta">' + esc(t.periodLabel) + ' · ' + esc(t.startedAtText) + '</span>' +
+        '</div>' +
         section('输入 · 缓存命中',   t.cachedInputUnitText,   t.cachedInputTokensText,   t.cachedInputCostText) +
         section('输入 · 缓存未命中', t.uncachedInputUnitText, t.uncachedInputTokensText, t.uncachedInputCostText) +
-        section('输出',              t.outputUnitText,        t.outputTokensText,        t.outputCostText);
+        section('输出',              t.outputUnitText,        t.outputTokensText,        t.outputCostText) +
+      '</div>';
     }
 
     function renderUserInput(text) {
@@ -185,13 +218,17 @@ export function renderHtml(): string {
 
     function renderDayTable(day, expanded) {
       if (!day) return '<div class="sub">今天暂无记录</div>';
-      const rows = day.turns.map(t =>
+      const rows = day.records.map(t =>
         '<tr>' +
           '<td>' + esc(t.startedAtText) + '</td>' +
           '<td class="model-cell">' +
             '<div class="v">' + esc(t.model) + '</div>' +
             '<div class="turn-meta-line"><span class="k">推理档位</span> <span class="v">' +
             esc(t.reasoningEffort || '未记录') + '</span></div>' +
+            (t.segmentCount > 1
+              ? '<div class="turn-meta-line"><span class="k">计费段</span> <span class="v">' +
+                esc(t.segmentIndex + ' / ' + t.segmentCount) + '</span></div>'
+              : '') +
           '</td>' +
           '<td class="identity-cell">' +
             '<div class="identity-key"><span class="k">API Key</span><span class="v">' +
@@ -207,12 +244,12 @@ export function renderHtml(): string {
       ).join('');
       const openAttr = expanded ? ' open' : '';
       return '<details' + openAttr + '>' +
-        '<summary>' + esc(day.date) + ' · ' + day.turnCount + ' 轮 · ' + esc(day.totalCostText) + ' 元</summary>' +
+        '<summary>' + esc(day.date) + ' · ' + day.recordCount + ' 条记录 · ' + esc(day.totalCostText) + ' 元</summary>' +
         '<table>' +
         '<thead><tr><th class="time-col">时间</th><th class="model-col">模型与推理</th><th class="identity-col">API Key / 用户输入</th><th class="cached-col">输入 · 缓存命中</th><th class="uncached-col">输入 · 缓存未命中</th><th class="output-col">输出</th><th class="cost-col">费用</th><th class="period-col">时段</th></tr></thead>' +
         '<tbody>' + rows + '</tbody>' +
         '<tfoot><tr>' +
-          '<td colspan="3">合计 ' + day.turnCount + ' 轮</td>' +
+          '<td colspan="3">合计 ' + day.recordCount + ' 条记录</td>' +
           '<td class="num">' + esc(day.totalCachedText) + '</td>' +
           '<td class="num">' + esc(day.totalUncachedText) + '</td>' +
           '<td class="num">' + esc(day.totalOutputText) + '</td>' +
@@ -238,6 +275,15 @@ export function renderHtml(): string {
           if (states[i] !== undefined) d.open = states[i];
         });
       }
+    }
+
+    function renderToday(date, day) {
+      const container = document.getElementById('today');
+      const states = [...container.querySelectorAll('details')].map(d => d.open);
+      container.innerHTML = '<h2>今天 · ' + esc(date) + '</h2>' + renderDayTable(day, true);
+      container.querySelectorAll('details').forEach((d, i) => {
+        if (states[i] !== undefined) d.open = states[i];
+      });
     }
 
     function snapshotDetails() {
@@ -273,6 +319,9 @@ export function renderHtml(): string {
         renderFull(msg.data);
       } else if (msg.type === 'current') {
         renderCurrentInto(msg.data);
+        if (Object.prototype.hasOwnProperty.call(msg, 'today')) {
+          renderToday(msg.todayDate, msg.today);
+        }
       }
     });
 

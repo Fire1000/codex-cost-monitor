@@ -1,9 +1,9 @@
 import * as vscode from 'vscode';
 import { LogWatcher, CostData, TurnRecord } from './logWatcher';
-import { estimateUsage } from './costCalculator';
+import { estimateSegments } from './costCalculator';
 import { renderHtml } from './webviewHtml';
-import { buildViewModel, turnToVM } from './viewModel';
-import { formatAmount, formatInt, formatTime } from './utils';
+import { buildViewModel, currentTurnToVM, dayToVM } from './viewModel';
+import { beijingToday, formatAmount, formatInt, formatTime } from './utils';
 import { SettingsPanel } from './settingsPanel';
 import { EMPTY_RUNTIME_INFO } from './runtimeInfo';
 
@@ -49,21 +49,29 @@ export function activate(context: vscode.ExtensionContext) {
             statusBar.show();
             return;
         }
-        const est = estimateUsage(t.usage, t.model, t.startedAt);
+        const estimate = estimateSegments(t.segments, t.model, t.startedAt);
         const apiKeyMasked = !t.completed && data.runtime.apiKeyMasked !== '未检测到'
             ? data.runtime.apiKeyMasked
             : (t.apiKeySnapshot?.apiKeyMasked || '未记录');
         const apiKeySource = !t.completed && data.runtime.apiKeySource
             ? data.runtime.apiKeySource
             : (t.apiKeySnapshot?.apiKeySource || '');
-        statusBar.text = `$(credit-card) 本轮 ¥${formatAmount(est.totalCost)}`;
+        statusBar.text = `$(credit-card) 本轮 ¥${formatAmount(estimate.totalCost)}`;
+        const segmentCosts = estimate.segments.length > 1
+            ? estimate.segments
+                .map((segment, index) =>
+                    `第${index + 1}段 ${segment.periodLabel} ¥${formatAmount(segment.totalCost)}`
+                )
+                .join('；')
+            : '';
         statusBar.tooltip = [
             `模型：${t.model}`,
             `推理档位：${t.reasoningEffort || data.runtime.reasoningEffort || '未记录'}`,
             `API Key：${apiKeyMasked}`,
             apiKeySource ? `凭据来源：${apiKeySource}` : '',
             `开始：${formatTime(t.startedAt)}`,
-            `计价：${est.periodLabel}`,
+            `计价：${estimate.periodLabel}`,
+            segmentCosts ? `分段费用：${segmentCosts}` : '',
             `输入：${formatInt(t.usage.input)}（缓存 ${formatInt(t.usage.cached)}）`,
             `输出：${formatInt(t.usage.output)}`,
             '',
@@ -75,10 +83,10 @@ export function activate(context: vscode.ExtensionContext) {
     const updatePanel = () => {
         const activePanel = panel;
         if (!activePanel || !activePanel.visible) return;
-        // 结构 = 天数 + 每天的轮数；结构变了就全量刷新
+        // 结构 = 天数 + 每天的计费记录；结构变了就全量刷新
         const structure = data.days
-            .map(day => `${day.date}:${day.turns
-                .map(turn => `${turn.id}:${turn.apiKeySnapshot?.apiKeyFingerprint || ''}`)
+            .map(day => `${day.date}:${day.records
+                .map(record => `${record.id}:${record.apiKeySnapshot?.apiKeyFingerprint || ''}`)
                 .join(',')}`)
             .join('|');
         if (structure !== lastStructure) {
@@ -94,16 +102,21 @@ export function activate(context: vscode.ExtensionContext) {
                     }
                 }, reportError);
         } else {
-            // 结构没变：只更新「当前轮」数字，历史不重绘（滚动不受影响）
+            // 结构没变：只更新本轮和今天的数字，较早的历史不重绘（滚动不受影响）
             const current = data.currentTurn
-                ? turnToVM(data.currentTurn, data.runtime)
+                ? currentTurnToVM(data.currentTurn, data.runtime)
                 : undefined;
             const signature = current ? JSON.stringify(current) : '';
             if (signature === lastCurrent) return;
             lastCurrent = signature;
+            const todayDate = beijingToday();
+            const todaySummary = data.days.find(day => day.date === todayDate);
+            const today = todaySummary ? dayToVM(todaySummary) : undefined;
             void activePanel.webview.postMessage({
                 type: 'current',
                 data: current || null,
+                todayDate,
+                today,
             }).then(sent => {
                 if (!sent) lastCurrent = '';
             }, reportError);

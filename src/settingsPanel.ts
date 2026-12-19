@@ -217,7 +217,7 @@ export class SettingsPanel {
   ${priceRows}
 
   <h2>高峰时段</h2>
-  <div class="hint">时间窗口按北京时间（HH:mm-HH:mm），命中任一时段且当天在勾选的星期内，即按高峰价计。</div>
+  <div class="hint">时间窗口按北京时间（HH:mm-HH:mm），命中任一时段且当天在勾选的星期内，即按高峰价计。同一任务跨时段时，会从时段切换边界起自动拆分计费。</div>
   <div id="windows">${windowRows}</div>
   <div class="row-actions"><button class="secondary small" id="add-window">+ 添加时段</button></div>
 

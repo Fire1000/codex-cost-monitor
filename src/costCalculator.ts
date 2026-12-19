@@ -34,6 +34,20 @@ export interface Estimate {
     totalCost: number;
 }
 
+export interface UsageSegment {
+    startedAt: number;
+    usage: TurnUsage;
+}
+
+export interface TurnCostEstimate {
+    segments: Estimate[];
+    periodLabel: string;
+    cachedInputTokens: number;
+    uncachedInputTokens: number;
+    outputTokens: number;
+    totalCost: number;
+}
+
 /** 模型名 → 价格表 key */
 function resolvePriceKey(model: string): string {
     const m = (model || '').toLowerCase();
@@ -84,5 +98,36 @@ export function estimateUsage(usage: TurnUsage, model: string, ts?: number): Est
         uncachedInputCost,
         outputCost,
         totalCost: cachedInputCost + uncachedInputCost + outputCost,
+    };
+}
+
+/**
+ * 对一个任务下的所有计费段分别取价并汇总。
+ * 没有任何用量时保留一个零金额段，便于本轮面板继续显示任务基础信息。
+ */
+export function estimateSegments(
+    usageSegments: readonly UsageSegment[],
+    model: string,
+    fallbackStartedAt?: number
+): TurnCostEstimate {
+    const inputs: readonly UsageSegment[] = usageSegments.length > 0
+        ? usageSegments
+        : [{
+            startedAt: fallbackStartedAt && isFinite(fallbackStartedAt)
+                ? fallbackStartedAt
+                : Date.now(),
+            usage: { input: 0, output: 0, cached: 0 },
+        }];
+    const segments = inputs.map(segment =>
+        estimateUsage(segment.usage, model, segment.startedAt)
+    );
+
+    return {
+        segments,
+        periodLabel: segments.map(segment => segment.periodLabel).join(' → '),
+        cachedInputTokens: segments.reduce((sum, segment) => sum + segment.cachedInputTokens, 0),
+        uncachedInputTokens: segments.reduce((sum, segment) => sum + segment.uncachedInputTokens, 0),
+        outputTokens: segments.reduce((sum, segment) => sum + segment.outputTokens, 0),
+        totalCost: segments.reduce((sum, segment) => sum + segment.totalCost, 0),
     };
 }

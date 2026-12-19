@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { getCodexHome } from './utils';
+import { getCodexHome, isPeakAt } from './utils';
 import { getRuntimeInfo, RuntimeInfo } from './runtimeInfo';
 import { ApiKeySnapshot, RuntimeHistoryStore } from './runtimeHistory';
 
@@ -8,6 +8,14 @@ export interface TurnUsage {
     input: number;
     output: number;
     cached: number;
+}
+
+export interface TurnSegment {
+    id: string;
+    index: number;
+    startedAt: number;   // 该计费段内第一条用量的时间；首段可与任务开始时间一致
+    endedAt: number;     // 该计费段内最后一条 token_count 时间
+    usage: TurnUsage;
 }
 
 export interface TurnRecord {
@@ -21,11 +29,29 @@ export interface TurnRecord {
     userInput: string;
     completed: boolean;
     apiKeySnapshot?: ApiKeySnapshot;
+    segments: TurnSegment[];
+}
+
+/** 历史表中展示的一条计费记录，对应原任务中的一个连续时段片段。 */
+export interface BillingRecord {
+    id: string;
+    turnId: string;
+    segmentIndex: number;
+    segmentCount: number;
+    startedAt: number;
+    endedAt: number;
+    usage: TurnUsage;
+    model: string;
+    reasoningEffort: string;
+    modelProvider: string;
+    userInput: string;
+    completed: boolean;
+    apiKeySnapshot?: ApiKeySnapshot;
 }
 
 export interface DaySummary {
-    date: string;         // YYYY-MM-DD 北京时间
-    turns: TurnRecord[];  // 内部按 startedAt 倒序（最新在前）
+    date: string;            // YYYY-MM-DD 北京时间
+    records: BillingRecord[]; // 内部按 startedAt 倒序（最新在前）
 }
 
 export interface CostData {
@@ -46,6 +72,7 @@ export class LogWatcher {
     private timer?: NodeJS.Timeout;
     private fileCache = new Map<string, { mtime: number; size: number; turns: TurnRecord[] }>();
     private running = false;
+    private refreshRequested = false;
     private initialScanComplete = false;
     private readonly knownTurnIds = new Set<string>();
     private readonly runtimeHistory?: RuntimeHistoryStore;
@@ -72,7 +99,11 @@ export class LogWatcher {
 
     refreshNow() {
         this.fileCache.clear();
-        this.tick();
+        if (this.running) {
+            this.refreshRequested = true;
+            return;
+        }
+        void this.tick();
     }
 
     private async tick() {
@@ -100,7 +131,6 @@ export class LogWatcher {
             }
 
             allTurns.sort((a, b) => a.startedAt - b.startedAt);
-            const days = groupByDay(allTurns);
             const currentTurn = allTurns.length > 0 ? allTurns[allTurns.length - 1] : undefined;
             const runtime = await getRuntimeInfo();
 
@@ -128,12 +158,19 @@ export class LogWatcher {
             }
             this.initialScanComplete = true;
 
+            const billingRecords = allTurns.flatMap(turn => toBillingRecords(turn));
+            const days = groupByDay(billingRecords);
             this.onUpdate({ currentTurn, days, runtime });
         } catch (error) {
             this.onError?.(error);
             // 静默，下一轮重试
         } finally {
             this.running = false;
+            if (this.refreshRequested) {
+                this.refreshRequested = false;
+                this.fileCache.clear();
+                void this.tick();
+            }
         }
     }
 }
@@ -145,6 +182,7 @@ async function parseFileTurns(filePath: string): Promise<TurnRecord[]> {
 
     const turns: TurnRecord[] = [];
     let current: TurnRecord | undefined;
+    let usageSamples: UsageSample[] = [];
     const fileBase = path.basename(filePath, '.jsonl');
     let idx = 0;
     let fileModelProvider = '';
@@ -188,34 +226,31 @@ async function parseFileTurns(filePath: string): Promise<TurnRecord[]> {
                     current.id = `${fileBase}:${eventTurnId}`;
                 }
             } else {
-                if (current) turns.push(current);
-                current = {
-                    id: nextTurnId(),
-                    startedAt: safeTs,
-                    endedAt: safeTs,
-                    usage: emptyUsage(),
-                    model: typeof model === 'string' ? model : 'unknown',
-                    reasoningEffort: typeof reasoningEffort === 'string' ? reasoningEffort : '',
-                    modelProvider: typeof modelProvider === 'string' ? modelProvider : '',
-                    userInput: '',
-                    completed: false,
-                };
+                if (current) {
+                    finalizeTurnSegments(current, usageSamples);
+                    turns.push(current);
+                }
+                current = createTurn(
+                    nextTurnId(),
+                    safeTs,
+                    model,
+                    reasoningEffort,
+                    modelProvider
+                );
+                usageSamples = [];
             }
         }
 
         // 文件开头没有 task_started 时隐含建一个 turn
         if (!current) {
-            current = {
-                id: nextTurnId(),
-                startedAt: safeTs,
-                endedAt: safeTs,
-                usage: emptyUsage(),
-                model: typeof model === 'string' ? model : 'unknown',
-                reasoningEffort: typeof reasoningEffort === 'string' ? reasoningEffort : '',
-                modelProvider: typeof modelProvider === 'string' ? modelProvider : '',
-                userInput: '',
-                completed: false,
-            };
+            current = createTurn(
+                nextTurnId(),
+                safeTs,
+                model,
+                reasoningEffort,
+                modelProvider
+            );
+            usageSamples = [];
         }
 
         if (typeof model === 'string' && model) current.model = model;
@@ -239,10 +274,16 @@ async function parseFileTurns(filePath: string): Promise<TurnRecord[]> {
         if (obj?.payload?.type === 'token_count') {
             const last = obj.payload.info?.last_token_usage;
             if (last) {
-                current.usage.input  += num(last.input_tokens);
-                current.usage.output += num(last.output_tokens);
-                current.usage.cached += num(last.cached_input_tokens);
+                const usage = {
+                    input: num(last.input_tokens),
+                    output: num(last.output_tokens),
+                    cached: num(last.cached_input_tokens),
+                };
+                current.usage.input  += usage.input;
+                current.usage.output += usage.output;
+                current.usage.cached += usage.cached;
                 current.endedAt = safeTs;
+                usageSamples.push({ at: safeTs, usage });
             }
         }
 
@@ -257,8 +298,135 @@ async function parseFileTurns(filePath: string): Promise<TurnRecord[]> {
         }
     }
 
-    if (current) turns.push(current);
+    if (current) {
+        finalizeTurnSegments(current, usageSamples);
+        turns.push(current);
+    }
     return turns;
+}
+
+interface UsageSample {
+    at: number;
+    usage: TurnUsage;
+}
+
+function createTurn(
+    id: string,
+    startedAt: number,
+    model: unknown,
+    reasoningEffort: unknown,
+    modelProvider: unknown
+): TurnRecord {
+    return {
+        id,
+        startedAt,
+        endedAt: startedAt,
+        usage: emptyUsage(),
+        model: typeof model === 'string' ? model : 'unknown',
+        reasoningEffort: typeof reasoningEffort === 'string' ? reasoningEffort : '',
+        modelProvider: typeof modelProvider === 'string' ? modelProvider : '',
+        userInput: '',
+        completed: false,
+        segments: [],
+    };
+}
+
+/**
+ * 将一次任务中的用量按记录时间所在的计费时段分段。
+ * 相邻用量只有在时段相同的情况下才合并；空闲 → 高峰 → 空闲会产生三段。
+ */
+function finalizeTurnSegments(turn: TurnRecord, samples: UsageSample[]): void {
+    const segments: TurnSegment[] = [];
+    let activePeak: boolean | undefined;
+    let previousSampleAt = turn.startedAt;
+    let previousPeak = isPeakAt(turn.startedAt);
+
+    for (const sample of samples) {
+        const isPeak = isPeakAt(sample.at);
+        let active = segments[segments.length - 1];
+        if (!active || activePeak !== isPeak) {
+            const startedAt = !active
+                ? (previousPeak === isPeak
+                    ? turn.startedAt
+                    : findContiguousPeriodStart(previousSampleAt, sample.at, isPeak))
+                : findContiguousPeriodStart(previousSampleAt, sample.at, isPeak);
+            active = {
+                id: '',
+                index: segments.length,
+                startedAt,
+                endedAt: sample.at,
+                usage: emptyUsage(),
+            };
+            segments.push(active);
+            activePeak = isPeak;
+        }
+
+        active.usage.input += sample.usage.input;
+        active.usage.output += sample.usage.output;
+        active.usage.cached += sample.usage.cached;
+        active.endedAt = sample.at;
+        previousSampleAt = sample.at;
+        previousPeak = isPeak;
+    }
+
+    if (segments.length === 0) {
+        segments.push({
+            id: turn.id,
+            index: 0,
+            startedAt: turn.startedAt,
+            endedAt: turn.endedAt,
+            usage: emptyUsage(),
+        });
+    } else {
+        for (const segment of segments) {
+            segment.id = segments.length === 1
+                ? turn.id
+                : `${turn.id}:segment-${segment.index + 1}`;
+        }
+    }
+    turn.segments = segments;
+}
+
+/**
+ * 找到 (previousAt, currentAt] 内最后一次切换到目标时段的边界。
+ * isPeakAt 的最小分辨率为分钟；向前逐分钟查找可兼容同一天多个窗口和跨周末/节假日。
+ */
+function findContiguousPeriodStart(
+    previousAt: number,
+    currentAt: number,
+    targetIsPeak: boolean
+): number {
+    const minute = 60_000;
+    const lower = Math.floor(previousAt / minute) * minute;
+    let start = Math.floor(currentAt / minute) * minute;
+    const maxSteps = 14 * 24 * 60;
+
+    for (let step = 0; step < maxSteps; step++) {
+        const earlier = start - minute;
+        if (earlier <= lower || isPeakAt(earlier) !== targetIsPeak) {
+            return start;
+        }
+        start = earlier;
+    }
+    return currentAt;
+}
+
+function toBillingRecords(turn: TurnRecord): BillingRecord[] {
+    return turn.segments.map(segment => ({
+        id: segment.id,
+        turnId: turn.id,
+        segmentIndex: segment.index,
+        segmentCount: turn.segments.length,
+        startedAt: segment.startedAt,
+        endedAt: segment.endedAt,
+        usage: { ...segment.usage },
+        model: turn.model,
+        reasoningEffort: turn.reasoningEffort,
+        modelProvider: turn.modelProvider,
+        userInput: turn.userInput,
+        completed: turn.completed,
+        apiKeySnapshot: turn.apiKeySnapshot,
+    }));
 }
 
 function extractUserInput(payload: any): string {
@@ -281,9 +449,9 @@ function isTurnStart(obj: any): boolean {
     return false;
 }
 
-function groupByDay(turns: TurnRecord[]): DaySummary[] {
-    const map = new Map<string, TurnRecord[]>();
-    for (const t of turns) {
+function groupByDay(records: BillingRecord[]): DaySummary[] {
+    const map = new Map<string, BillingRecord[]>();
+    for (const t of records) {
         const date = beijingDate(t.startedAt);
         if (!map.has(date)) map.set(date, []);
         map.get(date)!.push(t);
@@ -291,7 +459,7 @@ function groupByDay(turns: TurnRecord[]): DaySummary[] {
     const days: DaySummary[] = [];
     for (const [date, list] of map) {
         list.sort((a, b) => b.startedAt - a.startedAt); // 最新在前
-        days.push({ date, turns: list });
+        days.push({ date, records: list });
     }
     days.sort((a, b) => b.date.localeCompare(a.date));
     return days;

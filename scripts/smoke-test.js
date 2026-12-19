@@ -4,12 +4,15 @@ const Module = require('module');
 const os = require('os');
 const path = require('path');
 
+const configuration = {};
 const vscodeMock = {
     workspace: {
         getConfiguration() {
             return {
-                get(_key, fallback) {
-                    return fallback;
+                get(key, fallback) {
+                    return Object.prototype.hasOwnProperty.call(configuration, key)
+                        ? configuration[key]
+                        : fallback;
                 },
                 inspect() {
                     return undefined;
@@ -124,8 +127,8 @@ async function main() {
         assert.strictEqual(updates.length, 1, 'watcher should publish one snapshot');
         assert.ok(updates[0].currentTurn.id.endsWith(':turn-c'));
         assert.ok(
-            updates[0].days.flatMap(day => day.turns)
-                .find(turn => turn.id.endsWith(':turn-b'))
+            updates[0].days.flatMap(day => day.records)
+                .find(record => record.id.endsWith(':turn-b'))
                 ?.apiKeySnapshot,
             'missing middle API key should be recovered from matching neighbors'
         );
@@ -159,10 +162,155 @@ async function main() {
             output: 0,
             cached: 0,
         });
+        assert.strictEqual(updates[2].currentTurn.segments.length, 1);
         watcher.dispose();
+
+        await testSplitBilling();
         console.log('Smoke tests passed.');
     } finally {
         Module._load = originalLoad;
+        delete process.env.CODEX_HOME;
+        fs.rmSync(temp, { recursive: true, force: true });
+    }
+}
+
+async function testSplitBilling() {
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-cost-split-'));
+    const sessionDir = path.join(temp, 'sessions', '2026', '12', '04');
+    fs.mkdirSync(sessionDir, { recursive: true });
+
+    const base = 'rollout-split';
+    const turnId = 'turn-split';
+    const sessionFile = path.join(sessionDir, `${base}.jsonl`);
+    const initialLines = [
+        event('2026-12-04T00:58:30.000Z', 'event_msg', {
+            type: 'task_started',
+            turn_id: turnId,
+        }),
+        event('2026-12-04T00:58:30.100Z', 'event_msg', {
+            type: 'user_message',
+            message: '跨时段任务',
+        }),
+        tokenCount('2026-12-04T00:59:00.000Z', 10, 4, 2),
+        '',
+    ];
+    fs.writeFileSync(sessionFile, `${initialLines.join('\n')}\n`, 'utf8');
+
+    process.env.CODEX_HOME = temp;
+
+    try {
+        const { LogWatcher } = require('../out/logWatcher');
+        const { buildViewModel } = require('../out/viewModel');
+        const updates = [];
+        const watcher = new LogWatcher(data => updates.push(data));
+        await watcher.tick();
+
+        assert.strictEqual(updates.length, 1, 'split test should publish one snapshot');
+        assert.strictEqual(updates[0].currentTurn.segments.length, 1);
+        let vm = buildViewModel(updates[0]);
+        assert.strictEqual(vm.currentTurn.totalCostText, '0.00001408');
+        assert.strictEqual(vm.currentTurn.segments[0].periodLabel, '空闲时段');
+
+        fs.appendFileSync(sessionFile, `${[
+            tokenCount('2026-12-04T01:00:30.000Z', 20, 8, 6),
+            tokenCount('2026-12-04T01:01:00.000Z', 30, 12, 7),
+            '',
+        ].join('\n')}\n`, 'utf8');
+        await watcher.tick();
+
+        assert.strictEqual(updates.length, 2);
+        assert.strictEqual(updates[1].currentTurn.segments.length, 2);
+        assert.deepStrictEqual(
+            updates[1].currentTurn.segments[0].usage,
+            { input: 10, cached: 4, output: 2 },
+            'earlier off-peak usage must remain unchanged after entering peak'
+        );
+        vm = buildViewModel(updates[1]);
+        assert.deepStrictEqual(
+            vm.currentTurn.segments.map(segment => segment.totalCostText),
+            ['0.00001408', '0.0001648']
+        );
+        assert.strictEqual(vm.currentTurn.totalCostText, '0.00017888');
+
+        fs.appendFileSync(sessionFile, `${[
+            tokenCount('2026-12-04T04:00:30.000Z', 40, 15, 9),
+            tokenCount('2026-12-04T04:01:00.000Z', 50, 20, 10),
+            event('2026-12-04T04:01:05.000Z', 'turn.completed', {}),
+            '',
+        ].join('\n')}\n`, 'utf8');
+        await watcher.tick();
+
+        assert.strictEqual(updates.length, 3);
+        const turn = updates[2].currentTurn;
+        assert.ok(turn);
+        assert.deepStrictEqual(turn.usage, {
+            input: 150,
+            cached: 59,
+            output: 34,
+        });
+        assert.strictEqual(turn.segments.length, 3);
+        assert.deepStrictEqual(
+            turn.segments.map(segment => segment.usage),
+            [
+                { input: 10, cached: 4, output: 2 },
+                { input: 50, cached: 20, output: 13 },
+                { input: 90, cached: 35, output: 19 },
+            ]
+        );
+        assert.deepStrictEqual(turn.segments.map(segment => segment.index), [0, 1, 2]);
+        assert.deepStrictEqual(
+            turn.segments.map(segment => segment.startedAt),
+            [
+                Date.parse('2026-12-04T00:58:30.100Z'),
+                Date.parse('2026-12-04T01:00:00.000Z'),
+                Date.parse('2026-12-04T04:00:00.000Z'),
+            ],
+            'later billing segments should start at the actual period boundary'
+        );
+        assert.ok(turn.segments[0].id.endsWith(`:${turnId}:segment-1`));
+        assert.ok(turn.segments[1].id.endsWith(`:${turnId}:segment-2`));
+        assert.ok(turn.segments[2].id.endsWith(`:${turnId}:segment-3`));
+
+        const records = updates[2].days.flatMap(day => day.records);
+        assert.strictEqual(records.length, 3);
+        assert.deepStrictEqual(
+            records.sort((a, b) => a.segmentIndex - b.segmentIndex)
+                .map(record => record.usage),
+            turn.segments.map(segment => segment.usage)
+        );
+
+        vm = buildViewModel(updates[2]);
+        assert.ok(vm.currentTurn);
+        assert.strictEqual(vm.currentTurn.segments.length, 3);
+        assert.deepStrictEqual(
+            vm.currentTurn.segments.map(segment => segment.periodLabel),
+            ['空闲时段', '高峰时段', '空闲时段']
+        );
+        assert.deepStrictEqual(
+            vm.currentTurn.segments.map(segment => segment.totalCostText),
+            ['0.00001408', '0.0001648', '0.0001317']
+        );
+        assert.strictEqual(
+            vm.currentTurn.periodLabel,
+            '空闲时段 → 高峰时段 → 空闲时段'
+        );
+        assert.strictEqual(vm.currentTurn.totalCostText, '0.00031058');
+
+        const dayVM = vm.today?.date === '2026-12-04'
+            ? vm.today
+            : vm.history.find(day => day.date === '2026-12-04');
+        assert.ok(dayVM, 'split records should remain available as history');
+        assert.strictEqual(dayVM.recordCount, 3);
+        assert.strictEqual(dayVM.records.length, 3);
+        assert.strictEqual(dayVM.totalCostText, '0.00031058');
+        assert.deepStrictEqual(
+            dayVM.records.slice().sort((a, b) => a.segmentIndex - b.segmentIndex)
+                .map(record => record.periodLabel),
+            ['空闲时段', '高峰时段', '空闲时段']
+        );
+
+        watcher.dispose();
+    } finally {
         delete process.env.CODEX_HOME;
         fs.rmSync(temp, { recursive: true, force: true });
     }
