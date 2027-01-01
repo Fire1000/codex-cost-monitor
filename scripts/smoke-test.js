@@ -166,6 +166,7 @@ async function main() {
         watcher.dispose();
 
         await testSplitBilling();
+        await testChinaPublicHolidays();
         console.log('Smoke tests passed.');
     } finally {
         Module._load = originalLoad;
@@ -313,6 +314,106 @@ async function testSplitBilling() {
     } finally {
         delete process.env.CODEX_HOME;
         fs.rmSync(temp, { recursive: true, force: true });
+    }
+}
+
+async function testChinaPublicHolidays() {
+    const { isPeakAt } = require('../out/utils');
+    const { estimateUsage } = require('../out/costCalculator');
+    const originalPeakHours = configuration.peakHours;
+    delete configuration.peakHours;
+
+    try {
+        assert.strictEqual(
+            isPeakAt(Date.parse('2026-10-05T02:00:00.000Z')),
+            false,
+            'National Day Monday should be off-peak without custom holiday config'
+        );
+        assert.strictEqual(
+            isPeakAt(Date.parse('2026-10-05T07:00:00.000Z')),
+            false,
+            'public holidays should remain off-peak during the afternoon peak window'
+        );
+
+        const holidayUsage = estimateUsage(
+            { input: 1_000_000, cached: 0, output: 0 },
+            'deepseek-flash',
+            Date.parse('2026-10-05T02:00:00.000Z')
+        );
+        assert.strictEqual(holidayUsage.isPeak, false);
+        assert.strictEqual(holidayUsage.periodLabel, '空闲时段');
+        assert.strictEqual(holidayUsage.totalCost, 1);
+
+        const normalWorkdayUsage = estimateUsage(
+            { input: 1_000_000, cached: 0, output: 0 },
+            'deepseek-flash',
+            Date.parse('2026-10-08T02:00:00.000Z')
+        );
+        assert.strictEqual(normalWorkdayUsage.isPeak, true);
+        assert.strictEqual(normalWorkdayUsage.periodLabel, '高峰时段');
+        assert.strictEqual(normalWorkdayUsage.totalCost, 2);
+
+        assert.strictEqual(
+            isPeakAt(Date.parse('2026-09-24T02:00:00.000Z')),
+            true,
+            'ordinary weekday before Mid-Autumn Festival should remain peak'
+        );
+        assert.strictEqual(
+            isPeakAt(Date.parse('2026-09-25T02:00:00.000Z')),
+            false,
+            'Mid-Autumn Festival Friday should be off-peak'
+        );
+        assert.strictEqual(
+            isPeakAt(Date.parse('2026-10-10T02:00:00.000Z')),
+            false,
+            'adjusted working Saturday should remain off-peak because it is a weekend'
+        );
+        assert.strictEqual(
+            isPeakAt(Date.parse('2027-02-08T02:00:00.000Z')),
+            false,
+            '2027 Spring Festival weekday should be off-peak'
+        );
+        assert.strictEqual(
+            isPeakAt(Date.parse('2027-02-15T02:00:00.000Z')),
+            true,
+            'first ordinary weekday after 2027 Spring Festival should be peak'
+        );
+        assert.strictEqual(
+            isPeakAt(Date.parse('2025-01-28T02:00:00.000Z')),
+            false,
+            '2025 Spring Festival Eve weekday should be off-peak'
+        );
+        assert.strictEqual(
+            isPeakAt(Date.parse('2025-02-05T02:00:00.000Z')),
+            true,
+            'first ordinary weekday after 2025 Spring Festival should be peak'
+        );
+
+        configuration.peakHours = {
+            windows: ['09:00-12:00', '14:00-18:00'],
+            weekdays: [1, 2, 3, 4, 5],
+            holidays: ['2027-03-01'],
+        };
+        assert.strictEqual(
+            isPeakAt(Date.parse('2027-03-01T02:00:00.000Z')),
+            false,
+            'custom holiday dates should be added to the built-in calendar'
+        );
+        assert.strictEqual(
+            isPeakAt(Date.parse('2027-03-02T02:00:00.000Z')),
+            true
+        );
+        assert.strictEqual(
+            isPeakAt(Date.parse('2026-10-05T02:00:00.000Z')),
+            false,
+            'built-in holidays should still apply when custom holidays are configured'
+        );
+    } finally {
+        if (originalPeakHours === undefined) {
+            delete configuration.peakHours;
+        } else {
+            configuration.peakHours = originalPeakHours;
+        }
     }
 }
 

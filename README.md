@@ -14,7 +14,7 @@
 - “今天”和“历史”按日期整理计费记录，API Key 与用户输入合并为一列上下展示。
 - 明细页面自动铺满编辑器区域，最小宽度为 980px。
 - 支持分别配置缓存命中输入、缓存未命中输入和输出的价格。
-- 支持配置高峰时段、星期与节假日。
+- 自动按中国法定节假日计算空闲时段，并支持补充自定义日期。
 - 可配置脱敏 API Key 历史文件的保存位置。
 
 ## 安装
@@ -30,7 +30,7 @@
 也可以在终端执行：
 
 ```powershell
-code --install-extension .\release\codex-cost-monitor-0.1.0.vsix
+code --install-extension .\release\codex-cost-monitor-0.1.1.vsix
 ```
 
 ### 前置条件
@@ -81,17 +81,19 @@ code --install-extension .\release\codex-cost-monitor-0.1.0.vsix
 
 ### 高峰时段
 
-时间按北京时间计算。`weekdays` 中 `1` 代表周一，`7` 代表周日；命中 `holidays` 时全天按空闲价计算。
+时间按北京时间计算。`weekdays` 中 `1` 代表周一，`7` 代表周日。
+
+扩展已内置国务院办公厅公布的 2025–2027 年中国法定节假日放假安排，无需配置，放假日期全天按空闲价计算。调休上班的周六、周日仍按自然周末计为空闲时段。
 
 ```json
 "codexCost.peakHours": {
   "windows": ["09:00-12:00", "14:00-18:00"],
   "weekdays": [1, 2, 3, 4, 5],
-  "holidays": ["2026-10-01", "2026-10-02"]
+  "holidays": ["2028-01-01"]
 }
 ```
 
-`peakHours` 是整体覆盖。修改时请填写完整的 `windows`、`weekdays` 和 `holidays`。
+`holidays` 只用于补充内置日历未覆盖的日期，内置法定节假日始终生效。`peakHours` 是整体覆盖，修改时请填写完整的 `windows`、`weekdays` 和 `holidays`。
 
 ### API Key 历史文件
 
@@ -112,7 +114,7 @@ code --install-extension .\release\codex-cost-monitor-0.1.0.vsix
 | `deepseek-v4-pro` | 空闲 | 0.15 | 4.5 | 13.5 |
 | `deepseek-v4-pro` | 高峰 | 0.30 | 9.0 | 27.0 |
 
-默认高峰时段为北京时间周一至周五 `09:00–12:00`、`14:00–18:00`。
+默认高峰时段为北京时间周一至周五 `09:00–12:00`、`14:00–18:00`，中国法定节假日、周末及每日其余时段为空闲时段。
 
 费用公式：
 
@@ -162,7 +164,7 @@ Get-ChildItem -Recurse -Filter "rollout-*.jsonl" "$env:USERPROFILE\.codex\sessio
 - 插件按 Codex 本地日志中的 token 记录估算。
 - 每个计费段会累加落到该时段内的模型请求 token 用量，并按该段时段价格计费。
 - 内置价格是参考价，DeepSeek 调价后需要在配置界面更新。
-- 请确认高峰时段和节假日配置符合实际计费规则。
+- 内置日历覆盖范围之外的年份，请确认已在 `holidays` 中补充对应日期。
 
 ### 历史轮次显示“未记录”API Key
 
@@ -199,6 +201,7 @@ src/
 ├── logWatcher.ts      # 扫描并解析 Codex 会话日志
 ├── runtimeInfo.ts     # 读取模型、Provider 与脱敏凭据
 ├── runtimeHistory.ts  # 保存按轮次关联的脱敏 API Key 快照
+├── chinaHolidays.ts   # 内置中国法定节假日放假安排
 ├── costCalculator.ts  # 模型匹配、时段判断和费用计算
 ├── viewModel.ts       # Webview 展示数据
 ├── webviewHtml.ts     # 费用明细页面

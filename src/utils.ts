@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import * as os from 'os';
 import * as path from 'path';
+import { isChinaPublicHoliday } from './chinaHolidays';
 
 export function formatAmount(v: number): string {
     if (!isFinite(v)) return '0';
@@ -47,7 +48,7 @@ export function isPeakAt(ts: number): boolean {
     const weekdays: number[] = (peakCfg.weekdays && peakCfg.weekdays.length)
         ? peakCfg.weekdays
         : [1, 2, 3, 4, 5];
-    const holidays: string[] = peakCfg.holidays || [];
+    const holidays: string[] = Array.isArray(peakCfg.holidays) ? peakCfg.holidays : [];
 
     const cn = new Date(ts + 8 * 3600 * 1000);
     const y = cn.getUTCFullYear();
@@ -55,7 +56,8 @@ export function isPeakAt(ts: number): boolean {
     const d = String(cn.getUTCDate()).padStart(2, '0');
     const dateStr = `${y}-${m}-${d}`;
 
-    if (holidays.includes(dateStr)) return false;
+    // 国务院公布的放假日期自动按空闲计；holidays 用于补充未内置的日期。
+    if (isChinaPublicHoliday(dateStr) || holidays.includes(dateStr)) return false;
 
     const day = cn.getUTCDay();
     const wd = day === 0 ? 7 : day;

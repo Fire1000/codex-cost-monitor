@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { resolveApiKeyHistoryFilePath } from './runtimeHistory';
+import { CHINA_PUBLIC_HOLIDAY_YEARS } from './chinaHolidays';
 
 const DEFAULTS = {
     prices: {
@@ -165,6 +166,11 @@ export class SettingsPanel {
         // 节假日
         const holidays: string[] = peakHours.holidays || [];
         const holidaysText = holidays.join('\n');
+        const firstHolidayYear = CHINA_PUBLIC_HOLIDAY_YEARS[0];
+        const lastHolidayYear = CHINA_PUBLIC_HOLIDAY_YEARS[CHINA_PUBLIC_HOLIDAY_YEARS.length - 1];
+        const builtInHolidayYears = firstHolidayYear === lastHolidayYear
+            ? String(firstHolidayYear)
+            : `${firstHolidayYear}–${lastHolidayYear}`;
 
         return /* html */ `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -227,8 +233,8 @@ export class SettingsPanel {
   </div>
 
   <div style="margin-top:12px">
-    <div class="hint">法定节假日（一行一个，YYYY-MM-DD，命中则全天按空闲价）</div>
-    <textarea id="holidays" placeholder="2026-10-01&#10;2026-10-02">${escapeHtml(holidaysText)}</textarea>
+    <div class="hint">已内置 ${builtInHolidayYears} 年中国法定节假日放假安排并自动全天按空闲价；这里只需补充额外日期（一行一个，YYYY-MM-DD）</div>
+    <textarea id="holidays" placeholder="2028-01-01">${escapeHtml(holidaysText)}</textarea>
   </div>
 
   <h2>API Key 历史文件</h2>
