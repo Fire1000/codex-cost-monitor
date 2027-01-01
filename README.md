@@ -30,7 +30,7 @@
 也可以在终端执行：
 
 ```powershell
-code --install-extension .\release\codex-cost-monitor-0.1.1.vsix
+code --install-extension .\release\codex-cost-monitor-1.0.0.vsix
 ```
 
 ### 前置条件
